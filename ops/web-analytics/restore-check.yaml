@@ -1,0 +1,90 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: web-analytics-restore-check-
+  namespace: database
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 900
+  ttlSecondsAfterFinished: 86400
+  template:
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      securityContext:
+        fsGroup: 70
+        seccompProfile: {type: RuntimeDefault}
+      volumes:
+        - name: archive
+          emptyDir: {sizeLimit: 100Mi}
+        - name: scratch
+          emptyDir: {sizeLimit: 512Mi}
+      initContainers:
+        - name: download
+          image: amazon/aws-cli:latest
+          envFrom:
+            - secretRef: {name: postgres-backup-r2}
+          env:
+            - {name: BACKUP_UTC, value: REPLACE_WITH_UTC_TIMESTAMP}
+          command: [sh, -ec]
+          args:
+            - |
+              echo "$BACKUP_UTC" | grep -Eq '^[0-9]{8}T[0-9]{6}Z$'
+              cd /archive
+              day="$(echo "$BACKUP_UTC" | sed -E 's/^(.{4})(..)(..).*/\1\/\2\/\3/')"
+              key="s3://${R2_BUCKET}/postgres/daily/${day}/web_analytics-${BACKUP_UTC}"
+              for ext in sha256 dump; do
+                aws --endpoint-url="$R2_ENDPOINT" s3 cp "$key.$ext" "web_analytics-$BACKUP_UTC.$ext" --no-progress
+              done
+              sha256sum -c "web_analytics-$BACKUP_UTC.sha256"
+              mv "web_analytics-$BACKUP_UTC.dump" analytics.dump
+              chmod 644 analytics.dump
+          resources:
+            requests: {cpu: 20m, memory: 64Mi}
+            limits: {cpu: 250m, memory: 256Mi}
+          volumeMounts: [{name: archive, mountPath: /archive}]
+      containers:
+        - name: restore
+          image: postgres:18.6-alpine
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 70
+            runAsGroup: 70
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          command: [sh, -ec]
+          args:
+            - |
+              export PGHOST=/scratch PGUSER=postgres PGDATA=/scratch/data
+              initdb -D "$PGDATA" --username=postgres --auth-local=trust >/dev/null
+              pg_ctl -D "$PGDATA" -o "-k /scratch -c listen_addresses='' -c shared_buffers=16MB" -w start
+              trap 'pg_ctl -D "$PGDATA" -m fast -w stop' EXIT
+              psql -v ON_ERROR_STOP=1 -d postgres -c 'CREATE ROLE web_analytics_reader; CREATE ROLE web_analytics_writer; CREATE ROLE web_analytics_owner'
+              createdb -O web_analytics_owner web_analytics_restore
+              pg_restore --exit-on-error --single-transaction -d web_analytics_restore /archive/analytics.dump
+              psql -X -v ON_ERROR_STOP=1 -d web_analytics_restore <<'SQL'
+              DO $$
+              BEGIN
+                IF (SELECT count(*) FROM sites WHERE enabled AND site_key IN ('main','iwtc')) <> 2 OR
+                   EXISTS (SELECT 1 FROM sites s LEFT JOIN cloudflare_rum_daily_visits d USING(account_id,site_tag,hostname)
+                     WHERE s.enabled GROUP BY s.site_key, s.coverage_start
+                     HAVING count(d.visit_date) = 0 OR min(d.visit_date) <> s.coverage_start OR
+                            count(d.visit_date) <> max(d.visit_date) - s.coverage_start + 1) THEN
+                  RAISE EXCEPTION 'Missing daily history in restored archive';
+                END IF;
+                IF NOT has_table_privilege('web_analytics_reader','cloudflare_rum_daily_visits','SELECT') OR
+                   has_table_privilege('web_analytics_reader','cloudflare_rum_daily_visits','UPDATE') OR
+                   NOT has_table_privilege('web_analytics_writer','cloudflare_rum_daily_visits','INSERT') THEN
+                  RAISE EXCEPTION 'Restored role grants do not match the service contract';
+                END IF;
+              END $$;
+              SELECT site_key, min(visit_date), max(visit_date), count(*), sum(visits)
+              FROM sites JOIN cloudflare_rum_daily_visits USING(account_id,site_tag,hostname)
+              GROUP BY site_key ORDER BY site_key;
+              SQL
+          resources:
+            requests: {cpu: 50m, memory: 96Mi}
+            limits: {cpu: 400m, memory: 256Mi}
+          volumeMounts:
+            - {name: archive, mountPath: /archive, readOnly: true}
+            - {name: scratch, mountPath: /scratch}
