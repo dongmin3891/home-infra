@@ -54,6 +54,17 @@ spec:
                     --no-acl \
                     --file="/backup/ddongmy-${TIMESTAMP}.dump"
 
+                  pg_dump \
+                    --host=postgres \
+                    --port=5432 \
+                    --username="${POSTGRES_USER}" \
+                    --dbname=web_analytics \
+                    --format=custom \
+                    --file="/backup/web_analytics-${TIMESTAMP}.dump"
+
+                  # A timestamp-specific manifest survives multiple backups on the same day.
+                  (cd /backup && sha256sum "web_analytics-${TIMESTAMP}.dump" > "web_analytics-${TIMESTAMP}.sha256")
+
                   pg_dumpall \
                     --host=postgres \
                     --port=5432 \
@@ -64,6 +75,7 @@ spec:
                   sha256sum \
                     "/backup/iwtc-${TIMESTAMP}.dump" \
                     "/backup/ddongmy-${TIMESTAMP}.dump" \
+                    "/backup/web_analytics-${TIMESTAMP}.dump" \
                     "/backup/globals-${TIMESTAMP}.sql.gz" \
                     > /backup/SHA256SUMS
 
