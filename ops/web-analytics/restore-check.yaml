@@ -63,7 +63,7 @@ spec:
               createdb -O web_analytics_owner web_analytics_restore
               pg_restore --exit-on-error --single-transaction -d web_analytics_restore /archive/analytics.dump
               psql -X -v ON_ERROR_STOP=1 -d web_analytics_restore <<'SQL'
-              DO $$
+              DO $restore_check$
               BEGIN
                 IF (SELECT count(*) FROM sites WHERE enabled AND site_key IN ('main','iwtc')) <> 2 OR
                    EXISTS (SELECT 1 FROM sites s LEFT JOIN cloudflare_rum_daily_visits d USING(account_id,site_tag,hostname)
@@ -77,7 +77,8 @@ spec:
                    NOT has_table_privilege('web_analytics_writer','cloudflare_rum_daily_visits','INSERT') THEN
                   RAISE EXCEPTION 'Restored role grants do not match the service contract';
                 END IF;
-              END $$;
+              END;
+              $restore_check$;
               SELECT site_key, min(visit_date), max(visit_date), count(*), sum(visits)
               FROM sites JOIN cloudflare_rum_daily_visits USING(account_id,site_tag,hostname)
               GROUP BY site_key ORDER BY site_key;
